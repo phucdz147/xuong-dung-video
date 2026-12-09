@@ -46,6 +46,10 @@ struct Chat {
     /// Whether the turn ended with a result, so a process that exits
     /// without one is said to have stopped.
     answered: bool,
+    /// What the person wrote while the agent was still on a turn, in
+    /// order: each goes in when the turn before it has its result, so the
+    /// agent takes one at a time and the column says Xong only at the end.
+    queue: VecDeque<String>,
 }
 
 /// One step the agent asked about.
@@ -79,12 +83,14 @@ pub fn install(app: &App) {
             pending: VecDeque::new(),
             generation: 0,
             answered: true,
+            queue: VecDeque::new(),
         })
     });
     agent.on_send(|text| send(text.to_string()));
     agent.on_answer(answer);
     agent.on_stop(stop);
     agent.on_restart(restart);
+    agent.on_login(login);
 }
 
 fn with_chat<T>(body: impl FnOnce(&mut Chat) -> T) -> Option<T> {
@@ -124,6 +130,7 @@ fn send(text: String) {
         return;
     }
     push("you", &text);
+    with_agent(|agent| agent.set_need_login(false));
     if with_chat(|chat| chat.stdin.is_none()).unwrap_or(true)
         && let Err(why) = start()
     {
@@ -144,9 +151,30 @@ fn send(text: String) {
         Some(path) => format!("[Xưởng Dựng Video · project đang mở trên màn hình: {path}]\n"),
         None => "[Xưởng Dựng Video · chưa mở project nào trên màn hình]\n".to_owned(),
     };
+    let content = format!("{context}{text}");
+    // The agent is still on a turn: this one waits for it.
+    let waiting = with_chat(|chat| {
+        if chat.answered {
+            None
+        } else {
+            chat.queue.push_back(content.clone());
+            Some(chat.queue.len())
+        }
+    })
+    .flatten();
+    if let Some(waiting) = waiting {
+        push("note", "Xếp hàng · agent đọc sau khi xong việc đang làm");
+        set_status(true, &format!("Agent đang làm… · còn {waiting} tin chờ"));
+        return;
+    }
+    deliver(content);
+}
+
+/// Hands one message to the agent and marks a turn as running.
+fn deliver(content: String) {
     let message = json!({
         "type": "user",
-        "message": { "role": "user", "content": format!("{context}{text}") },
+        "message": { "role": "user", "content": content },
     });
     if let Err(why) = write_line(&message) {
         push("error", &format!("Không gửi được cho agent: {why}"));
@@ -246,8 +274,21 @@ fn stop() {
         }
         with_agent(|agent| agent.set_asking(false));
     }
+    let dropped = with_chat(|chat| {
+        let dropped = chat.queue.len();
+        chat.queue.clear();
+        dropped
+    })
+    .unwrap_or(0);
     let _ = write_line(&interrupt);
-    push("note", "Anh đã bảo agent dừng");
+    if dropped > 0 {
+        push(
+            "note",
+            &format!("Anh đã bảo agent dừng · bỏ {dropped} tin đang chờ"),
+        );
+    } else {
+        push("note", "Anh đã bảo agent dừng");
+    }
 }
 
 /// Ends the process and the conversation, for a fresh one.
@@ -261,6 +302,7 @@ fn restart() {
         }
         chat.pending.clear();
         chat.answered = true;
+        chat.queue.clear();
         chat.lines.set_vec(Vec::new());
     });
     with_agent(|agent| agent.set_asking(false));
@@ -418,7 +460,14 @@ fn on_event(generation: u64, event: Value) {
         "assistant" => {
             for block in event["message"]["content"].as_array().into_iter().flatten() {
                 match block["type"].as_str() {
-                    Some("text") => push("agent", block["text"].as_str().unwrap_or("")),
+                    Some("text") => {
+                        let text = block["text"].as_str().unwrap_or("");
+                        if signed_out(text) {
+                            ask_login();
+                        } else {
+                            push("agent", text);
+                        }
+                    }
                     Some("tool_use") => {
                         let name = block["name"].as_str().unwrap_or("");
                         push("tool", &format!("→ {}", friendly(name, &block["input"])));
@@ -454,9 +503,25 @@ fn on_event(generation: u64, event: Value) {
             with_chat(|chat| chat.answered = true);
             if event["is_error"].as_bool().unwrap_or(false) {
                 let why = event["result"].as_str().unwrap_or("agent báo lỗi");
-                push("error", why);
+                if signed_out(why) {
+                    ask_login();
+                } else {
+                    push("error", why);
+                }
             }
-            set_status(false, "Xong · nhắn tiếp nếu cần");
+            // The next message the person wrote meanwhile, if any.
+            let next =
+                with_chat(|chat| chat.queue.pop_front().map(|next| (next, chat.queue.len())))
+                    .flatten();
+            match next {
+                Some((next, left)) => {
+                    deliver(next);
+                    if left > 0 {
+                        set_status(true, &format!("Agent đang làm… · còn {left} tin chờ"));
+                    }
+                }
+                None => set_status(false, "Xong · nhắn tiếp nếu cần"),
+            }
         }
         _ => {}
     }
@@ -468,6 +533,7 @@ fn on_ended(generation: u64) {
     }
     let answered = with_chat(|chat| {
         chat.stdin = None;
+        chat.queue.clear();
         if let Some(mut child) = chat.child.take() {
             let _ = child.wait();
         }
@@ -479,10 +545,82 @@ fn on_ended(generation: u64) {
     if !answered {
         push(
             "error",
-            "Agent dừng giữa chừng. Kiểm tra Claude Code đã đăng nhập chưa (mở cửa sổ Claude gõ /login), rồi gửi lại.",
+            "Agent dừng giữa chừng. Kiểm tra Claude Code đã đăng nhập chưa, rồi gửi lại.",
         );
     }
     set_status(false, "Agent nghỉ · gửi tin để mở lại");
+}
+
+/// Claude Code's words for a sign-in that is missing or ran out.
+fn signed_out(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("failed to authenticate")
+        || text.contains("claude auth login")
+        || text.contains("please run /login")
+        || text.contains("invalid api key")
+        || text.contains("oauth token has expired")
+}
+
+/// Shows the sign-in card in place of Claude Code's raw error, once.
+fn ask_login() {
+    let mut shown = false;
+    with_agent(|agent| shown = agent.get_need_login());
+    if !shown {
+        push("note", "Claude trên máy này hết hạn đăng nhập");
+        with_agent(|agent| agent.set_need_login(true));
+    }
+}
+
+/// Opens a window of its own running `claude auth login`, which opens the
+/// browser to sign in. The process behind the chat is ended, so the next
+/// message starts one that reads the new sign-in.
+fn login() {
+    let Some((program, _)) = find_claude() else {
+        push(
+            "error",
+            "Không tìm thấy Claude Code trên máy này. Cài Claude Code rồi mở lại app.",
+        );
+        return;
+    };
+    with_chat(|chat| {
+        chat.generation += 1;
+        chat.stdin = None;
+        if let Some(mut child) = chat.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        chat.pending.clear();
+        chat.answered = true;
+        chat.queue.clear();
+    });
+    with_agent(|agent| agent.set_asking(false));
+    #[cfg(windows)]
+    let opened = {
+        use std::os::windows::process::CommandExt;
+        // A console of its own, left open after so the person sees it end.
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        Command::new("cmd.exe")
+            .raw_arg(format!("/k \"\"{}\" auth login\"", program.display()))
+            .current_dir(app_root())
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+    };
+    #[cfg(not(windows))]
+    let opened = Command::new(&program)
+        .args(["auth", "login"])
+        .current_dir(app_root())
+        .spawn();
+    match opened {
+        Ok(_) => {
+            push(
+                "note",
+                "Đã mở cửa sổ đăng nhập. Anh đăng nhập trên trình duyệt, xong thì gửi lại tin nhắn.",
+            );
+            with_agent(|agent| agent.set_need_login(false));
+            set_status(false, "Đang chờ anh đăng nhập lại");
+        }
+        Err(why) => push("error", &format!("Không mở được cửa sổ đăng nhập: {why}")),
+    }
 }
 
 /// A tool call as the person would say it.
