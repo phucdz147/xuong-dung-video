@@ -203,59 +203,95 @@ export component AgentPanel inherits Rectangle {
         HorizontalLayout {
             spacing: 6px;
 
-            Rectangle {
+            // The field wraps and grows with what is written, up to six
+            // lines; past that it scrolls and keeps the caret in sight.
+            // Enter sends, Shift+Enter starts a new line.
+            field := Rectangle {
+                property <length> pad-y: 8px;
+                property <length> line: Theme.fs-lg * 1.4;
                 horizontal-stretch: 1;
-                min-height: 34px;
+                height: Math.clamp(input.preferred-height + 2 * self.pad-y, 34px, 6 * self.line + 2 * self.pad-y);
                 background: Theme.field;
                 border-radius: Theme.r;
                 border-width: 1px;
                 border-color: input.has-focus ? Theme.accent : Theme.line;
+                clip: true;
+
+                function reveal(y: length) {
+                    if (y + flick.content-y < 0) {
+                        flick.content-y = Math.min(0px, -y);
+                    } else if (y + self.line + flick.content-y > flick.height) {
+                        flick.content-y = Math.max(flick.height - flick.content-height,
+                            flick.height - y - self.line);
+                    }
+                }
+
+                function submit() {
+                    if (input.text != "" && !Agent.busy) {
+                        Agent.send(input.text);
+                        input.text = "";
+                        flick.content-y = 0;
+                    }
+                }
 
                 TouchArea {
                     mouse-cursor: MouseCursor.text;
                     clicked => { input.focus(); }
                 }
 
-                input := TextInput {
+                flick := Flickable {
                     x: 10px;
+                    y: field.pad-y;
                     width: parent.width - 20px;
-                    y: (parent.height - self.height) / 2;
-                    single-line: true;
-                    color: Theme.fg;
-                    font-size: Theme.fs-lg;
-                    enabled: !Agent.asking;
-                    accepted => {
-                        if (self.text != "" && !Agent.busy) {
-                            Agent.send(self.text);
-                            self.text = "";
+                    height: parent.height - 2 * field.pad-y;
+                    content-height: Math.max(self.height, input.preferred-height);
+                    // A drag over words is a selection, not a scroll.
+                    interactive: false;
+
+                    input := TextInput {
+                        width: parent.width;
+                        height: Math.max(self.preferred-height, flick.height);
+                        single-line: false;
+                        wrap: word-wrap;
+                        color: Theme.fg;
+                        font-size: Theme.fs-lg;
+                        enabled: !Agent.asking;
+                        cursor-position-changed(at) => { field.reveal(at.y); }
+                        key-pressed(event) => {
+                            if (event.text == Key.Return && !event.modifiers.shift) {
+                                field.submit();
+                                return accept;
+                            }
+                            return reject;
                         }
                     }
                 }
 
                 if input.text == "": Text {
                     x: 10px;
-                    y: (parent.height - self.height) / 2;
-                    text: Agent.busy ? "Agent đang làm…" : "Nhắn agent…";
+                    y: field.pad-y;
+                    text: Agent.busy ? "Agent đang làm…" : "Nhắn agent… (Shift+Enter để xuống dòng)";
                     color: Theme.fg-dim;
                     font-size: Theme.fs-lg;
                 }
             }
 
-            if !Agent.busy: Button {
-                label: "Gửi";
-                primary: true;
-                large: true;
-                enabled: input.text != "";
-                clicked => {
-                    Agent.send(input.text);
-                    input.text = "";
+            // The buttons sit at the field's bottom as it grows.
+            VerticalLayout {
+                alignment: end;
+                if !Agent.busy: Button {
+                    label: "Gửi";
+                    primary: true;
+                    large: true;
+                    enabled: input.text != "";
+                    clicked => { field.submit(); }
                 }
-            }
 
-            if Agent.busy: Button {
-                label: "Dừng";
-                large: true;
-                clicked => { Agent.stop(); }
+                if Agent.busy: Button {
+                    label: "Dừng";
+                    large: true;
+                    clicked => { Agent.stop(); }
+                }
             }
         }
     }
