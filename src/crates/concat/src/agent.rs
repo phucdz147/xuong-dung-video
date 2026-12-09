@@ -46,6 +46,10 @@ struct Chat {
     /// Whether the turn ended with a result, so a process that exits
     /// without one is said to have stopped.
     answered: bool,
+    /// What the person wrote while the agent was still on a turn, in
+    /// order: each goes in when the turn before it has its result, so the
+    /// agent takes one at a time and the column says Xong only at the end.
+    queue: VecDeque<String>,
 }
 
 /// One step the agent asked about.
@@ -79,6 +83,7 @@ pub fn install(app: &App) {
             pending: VecDeque::new(),
             generation: 0,
             answered: true,
+            queue: VecDeque::new(),
         })
     });
     agent.on_send(|text| send(text.to_string()));
@@ -146,9 +151,30 @@ fn send(text: String) {
         Some(path) => format!("[Xưởng Dựng Video · project đang mở trên màn hình: {path}]\n"),
         None => "[Xưởng Dựng Video · chưa mở project nào trên màn hình]\n".to_owned(),
     };
+    let content = format!("{context}{text}");
+    // The agent is still on a turn: this one waits for it.
+    let waiting = with_chat(|chat| {
+        if chat.answered {
+            None
+        } else {
+            chat.queue.push_back(content.clone());
+            Some(chat.queue.len())
+        }
+    })
+    .flatten();
+    if let Some(waiting) = waiting {
+        push("note", "Xếp hàng · agent đọc sau khi xong việc đang làm");
+        set_status(true, &format!("Agent đang làm… · còn {waiting} tin chờ"));
+        return;
+    }
+    deliver(content);
+}
+
+/// Hands one message to the agent and marks a turn as running.
+fn deliver(content: String) {
     let message = json!({
         "type": "user",
-        "message": { "role": "user", "content": format!("{context}{text}") },
+        "message": { "role": "user", "content": content },
     });
     if let Err(why) = write_line(&message) {
         push("error", &format!("Không gửi được cho agent: {why}"));
@@ -248,8 +274,21 @@ fn stop() {
         }
         with_agent(|agent| agent.set_asking(false));
     }
+    let dropped = with_chat(|chat| {
+        let dropped = chat.queue.len();
+        chat.queue.clear();
+        dropped
+    })
+    .unwrap_or(0);
     let _ = write_line(&interrupt);
-    push("note", "Anh đã bảo agent dừng");
+    if dropped > 0 {
+        push(
+            "note",
+            &format!("Anh đã bảo agent dừng · bỏ {dropped} tin đang chờ"),
+        );
+    } else {
+        push("note", "Anh đã bảo agent dừng");
+    }
 }
 
 /// Ends the process and the conversation, for a fresh one.
@@ -263,6 +302,7 @@ fn restart() {
         }
         chat.pending.clear();
         chat.answered = true;
+        chat.queue.clear();
         chat.lines.set_vec(Vec::new());
     });
     with_agent(|agent| agent.set_asking(false));
@@ -469,7 +509,19 @@ fn on_event(generation: u64, event: Value) {
                     push("error", why);
                 }
             }
-            set_status(false, "Xong · nhắn tiếp nếu cần");
+            // The next message the person wrote meanwhile, if any.
+            let next =
+                with_chat(|chat| chat.queue.pop_front().map(|next| (next, chat.queue.len())))
+                    .flatten();
+            match next {
+                Some((next, left)) => {
+                    deliver(next);
+                    if left > 0 {
+                        set_status(true, &format!("Agent đang làm… · còn {left} tin chờ"));
+                    }
+                }
+                None => set_status(false, "Xong · nhắn tiếp nếu cần"),
+            }
         }
         _ => {}
     }
@@ -481,6 +533,7 @@ fn on_ended(generation: u64) {
     }
     let answered = with_chat(|chat| {
         chat.stdin = None;
+        chat.queue.clear();
         if let Some(mut child) = chat.child.take() {
             let _ = child.wait();
         }
@@ -538,6 +591,7 @@ fn login() {
         }
         chat.pending.clear();
         chat.answered = true;
+        chat.queue.clear();
     });
     with_agent(|agent| agent.set_asking(false));
     #[cfg(windows)]

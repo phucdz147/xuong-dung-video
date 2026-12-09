@@ -265,7 +265,7 @@ export component AgentPanel inherits Rectangle {
                 }
 
                 function submit() {
-                    if (input.text != "" && !Agent.busy) {
+                    if (input.text != "") {
                         Agent.send(input.text);
                         input.text = "";
                         flick.content-y = 0;
@@ -308,7 +308,7 @@ export component AgentPanel inherits Rectangle {
                 if input.text == "": Text {
                     x: 10px;
                     y: field.pad-y;
-                    text: Agent.busy ? "Agent đang làm…" : "Nhắn agent… (Shift+Enter để xuống dòng)";
+                    text: Agent.busy ? "Agent đang làm… vẫn nhắn thêm được" : "Nhắn agent… (Shift+Enter để xuống dòng)";
                     color: Theme.fg-dim;
                     font-size: Theme.fs-lg;
                 }
@@ -317,18 +317,21 @@ export component AgentPanel inherits Rectangle {
             // The buttons sit at the field's bottom as it grows.
             VerticalLayout {
                 alignment: end;
-                if !Agent.busy: Button {
-                    label: "Gửi";
-                    primary: true;
-                    large: true;
-                    enabled: input.text != "";
-                    clicked => { field.submit(); }
-                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button {
+                        label: "Gửi";
+                        primary: true;
+                        large: true;
+                        enabled: input.text != "";
+                        clicked => { field.submit(); }
+                    }
 
-                if Agent.busy: Button {
-                    label: "Dừng";
-                    large: true;
-                    clicked => { Agent.stop(); }
+                    if Agent.busy: Button {
+                        label: "Dừng";
+                        large: true;
+                        clicked => { Agent.stop(); }
+                    }
                 }
             }
         }
