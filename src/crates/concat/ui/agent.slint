@@ -35,8 +35,12 @@ export global Agent {
     in property <bool> asking;
     in property <string> ask-title;
     in property <string> ask-detail;
+    /// Claude Code on this machine is signed out or its sign-in ran out:
+    /// a card offers to sign in again.
+    in property <bool> need-login;
 
     callback send(string);
+    callback login();
     callback stop();
     callback answer(bool);
     callback restart();
@@ -154,6 +158,40 @@ export component AgentPanel inherits Rectangle {
 
                 for line in Agent.lines: Bubble {
                     line: line;
+                }
+            }
+        }
+
+        // Claude Code's sign-in ran out: one button signs in again.
+        if Agent.need-login: Rectangle {
+            background: Theme.raised;
+            border-radius: Theme.r;
+            border-width: 1px;
+            border-color: Theme.warn;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                Text {
+                    text: "Claude trên máy này hết hạn đăng nhập";
+                    wrap: word-wrap;
+                    color: Theme.fg;
+                    font-size: Theme.fs-lg;
+                    font-weight: Theme.weight-title;
+                }
+                Text {
+                    text: "Bấm Đăng nhập lại: một cửa sổ đen và trình duyệt sẽ mở ra, anh đăng nhập tài khoản Claude rồi bấm cho phép. Xong thì gửi lại tin nhắn.";
+                    wrap: word-wrap;
+                    color: Theme.fg-muted;
+                    font-size: Theme.fs-sm;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button {
+                        label: "Đăng nhập lại";
+                        primary: true;
+                        clicked => { Agent.login(); }
+                    }
                 }
             }
         }
